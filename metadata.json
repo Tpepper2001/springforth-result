@@ -1,0 +1,6 @@
+{
+  "name": "Springforth Result System",
+  "description": "School result management and report card generation system",
+  "permissions": [],
+  "capabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

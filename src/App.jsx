@@ -6,8 +6,8 @@ import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 
 // ==================== CONFIGURATION ====================
-const supabaseUrl = 'https://ghlnenmfwlpwlqdrbean.supabase.co';
-const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdobG5lbm1md2xwd2xxZHJiZWFuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjQ0MTE0MDQsImV4cCI6MjA3OTk4NzQwNH0.rNILUdI035c4wl4kFkZFP4OcIM_t7bNMqktKm25d5Gg';
+const supabaseUrl = process.env.REACT_APP_SUPABASE_URL || 'https://ghlnenmfwlpwlqdrbean.supabase.co';
+const supabaseKey = process.env.REACT_APP_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdobG5lbm1md2xwd2xxZHJiZWFuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjQ0MTE0MDQsImV4cCI6MjA3OTk4NzQwNH0.rNILUdI035c4wl4kFkZFP4OcIM_t7bNMqktKm25d5Gg';
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 // ==================== SUPABASE HEARTBEAT ====================
@@ -28,10 +28,14 @@ const useSupabaseHeartbeat = () => {
 };
 
 // ==================== TERM CONTEXT ====================
-const TermContext = createContext({ term: 'term2', setTerm: () => {} });
+const TermContext = createContext({ term: 'term1_2026_2027', setTerm: () => {} });
 const useTerm = () => useContext(TermContext);
 
-const TERM_LABELS = { term2: '2nd Term', term3: '3rd Term' };
+const TERM_LABELS = {
+  term2: '2nd Term',
+  term3: '3rd Term',
+  term1_2026_2027: '1st Term 2026/2027'
+};
 
 // ==================== CONSTANTS ====================
 const BEHAVIORS = ['RESPECT', 'RESPONSIBILITY', 'EMPATHY', 'SELF DISCIPLINE', 'COOPERATION', 'LEADERSHIP', 'HONESTY'];
@@ -305,12 +309,13 @@ const TeacherDashboard = () => {
         const studentComments = allCom.find(c => c.student_id === student.id) || { behaviors: {} };
         const className = student.classes?.name || 'General';
         const blob = await pdf(
-          <ResultPDF school={school} student={student} results={studentResults} comments={studentComments} type={zipType} termLabel={TERM_LABELS[term]} />
+          <ResultPDF school={school} student={student} results={studentResults} comments={studentComments} type={zipType} termLabel={TERM_LABELS[term] || term} />
         ).toBlob();
         zip.folder(className).file(`${student.name.replace(/\s+/g, '_')}_Result.pdf`, blob);
       }
       const content = await zip.generateAsync({ type: 'blob' });
-      saveAs(content, `${school.name.replace(/\s+/g, '_')}_${TERM_LABELS[term].replace(' ', '_')}_${zipType.toUpperCase()}_Reports.zip`);
+      const safeTermName = (TERM_LABELS[term] || term).replace(/\s+/g, '_').replace(/[/\\?%*:|"<>]/g, '-');
+      saveAs(content, `${school.name.replace(/\s+/g, '_')}_${safeTermName}_${zipType.toUpperCase()}_Reports.zip`);
     } catch (err) { alert("ZIP Error: " + err.message); } finally { setIsZipping(false); }
   };
 
@@ -394,7 +399,7 @@ const TeacherDashboard = () => {
               {isLocked && (
                 <div className="flex items-center gap-3 bg-amber-50 border border-amber-200 text-amber-700 px-5 py-3 rounded-2xl">
                   <Lock size={15} className="shrink-0" />
-                  <p className="text-xs font-black uppercase tracking-wider">2nd Term is locked — results are read-only. Switch to 3rd Term to enter new scores.</p>
+                  <p className="text-xs font-black uppercase tracking-wider">2nd Term is locked — results are read-only. Switch to an active term (3rd Term or 1st Term 2026/2027) to enter new scores.</p>
                 </div>
               )}
 
@@ -483,7 +488,7 @@ const TeacherDashboard = () => {
                   <textarea
                     disabled={isLocked}
                     className={`w-full p-6 border-2 rounded-3xl h-32 outline-none transition ${isLocked ? 'bg-slate-50 text-slate-400 cursor-not-allowed border-slate-200 resize-none' : 'focus:border-indigo-500'}`}
-                    placeholder={isLocked ? 'Locked — switch to 3rd Term to edit remarks' : 'Form Tutor Remark...'}
+                    placeholder={isLocked ? 'Locked — switch to an active term to edit remarks' : 'Form Tutor Remark...'}
                     value={commentData.tutor_comment || ''}
                     onChange={(e) => { if (!isLocked) setCommentData({ ...commentData, tutor_comment: e.target.value }); }}
                   />
@@ -505,8 +510,8 @@ const TeacherDashboard = () => {
           <div className="bg-white p-4 flex justify-between rounded-t-3xl border-b shadow-xl">
             <button onClick={() => setPreview(null)} className="text-red-500 font-black flex items-center gap-2"><X size={20} /> CLOSE</button>
             <PDFDownloadLink
-              document={<ResultPDF school={school} student={selectedStudent} results={currentResults} comments={commentData} type={preview} termLabel={TERM_LABELS[term]} />}
-              fileName={`${selectedStudent?.name}_${TERM_LABELS[term]}_Result.pdf`}
+              document={<ResultPDF school={school} student={selectedStudent} results={currentResults} comments={commentData} type={preview} termLabel={TERM_LABELS[term] || term} />}
+              fileName={`${selectedStudent?.name}_${(TERM_LABELS[term] || term).replace(/\s+/g, '_').replace(/[/\\?%*:|"<>]/g, '-')}_Result.pdf`}
               className="bg-indigo-600 text-white px-8 py-3 rounded-2xl font-black uppercase text-xs"
             >Download</PDFDownloadLink>
           </div>
@@ -667,7 +672,7 @@ const CentralAdminDashboard = () => {
 // ==================== PARENT PORTAL ====================
 const ParentPortal = () => {
   const [id, setId] = useState('');
-  const [termChoice, setTermChoice] = useState('term2');
+  const [termChoice, setTermChoice] = useState('term1_2026_2027');
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const lookup = async () => {
@@ -678,8 +683,8 @@ const ParentPortal = () => {
       .eq('admission_no', id)
       .maybeSingle();
     if (st) {
-      const termComment = st.comments?.find(c => c.term === termChoice);
-      const termResults = st.results?.filter(r => r.term === termChoice);
+      const termComment = st.comments?.find(c => c.term === termChoice || (termChoice === 'term1_2026_2027' && c.term === 'term1'));
+      const termResults = st.results?.filter(r => r.term === termChoice || (termChoice === 'term1_2026_2027' && r.term === 'term1'));
       if (termComment?.submission_status === 'approved') {
         setData({ ...st, results: termResults, comments: [termComment] });
       } else {
@@ -695,20 +700,20 @@ const ParentPortal = () => {
     <div className="fixed inset-0 z-50 bg-white flex flex-col">
       <button onClick={() => setData(null)} className="p-6 bg-slate-900 text-white font-black flex items-center gap-3 text-xs uppercase">← Back</button>
       <PDFViewer className="flex-1 border-none">
-        <ResultPDF school={data.schools} student={data} results={data.results} comments={data.comments[0]} type="full" termLabel={TERM_LABELS[termChoice]} />
+        <ResultPDF school={data.schools} student={data} results={data.results} comments={data.comments[0]} type="full" termLabel={TERM_LABELS[termChoice] || termChoice} />
       </PDFViewer>
     </div>
   );
 
   return (
     <div className="min-h-screen bg-indigo-950 flex items-center justify-center p-4">
-      <div className="bg-white p-12 rounded-[60px] max-w-md w-full text-center">
+      <div className="bg-white p-12 rounded-[60px] max-w-lg w-full text-center">
         <GraduationCap size={70} className="mx-auto text-indigo-600 mb-6" />
         <h2 className="text-3xl font-black mb-10 text-slate-800 uppercase">Parent Portal</h2>
         <input className="w-full border-2 p-5 rounded-[30px] mb-4 text-center font-black" placeholder="ADM-XXXX" onChange={(e) => setId(e.target.value)} />
-        <div className="flex gap-3 mb-6">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-6">
           {Object.entries(TERM_LABELS).map(([key, label]) => (
-            <button key={key} onClick={() => setTermChoice(key)} className={`flex-1 py-3 rounded-[20px] font-black text-xs uppercase transition ${termChoice === key ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500'}`}>{label}</button>
+            <button key={key} onClick={() => setTermChoice(key)} className={`py-3 px-2 rounded-[20px] font-black text-xs uppercase transition ${termChoice === key ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>{label}</button>
           ))}
         </div>
         <button onClick={lookup} className="w-full bg-indigo-600 text-white py-6 rounded-[30px] font-black uppercase text-xs">
@@ -738,7 +743,7 @@ const TermSwitcher = ({ term, setTerm }) => (
 // ==================== MAIN APP ====================
 const App = () => {
   const [view, setView] = useState('teacher');
-  const [term, setTerm] = useState('term2');
+  const [term, setTerm] = useState('term1_2026_2027');
 
   // 💓 Supabase heartbeat — prevents free-tier auto-pause
   useSupabaseHeartbeat();
