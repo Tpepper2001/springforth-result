@@ -646,7 +646,6 @@ const AdminDashboard = () => {
     if (!schools || schools.length === 0) return;
     const s = schools[0];
     const { data: st } = await supabase.from('students').select('*, classes(name)').eq('school_id', s.id);
-    if (request.current !== token) return;
     setStudents(st || []); setSchool(s || {});
   }, []);
 
