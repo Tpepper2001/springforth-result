@@ -220,8 +220,38 @@ const TeacherDashboard = () => {
   const [side, setSide] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
 
-  // 🔒 2nd Term is read-only — editing is only allowed for 3rd Term
-  const isLocked = term === 'term2';
+  const [archive, setArchive] = useState({});
+  const [refresh, setRefresh] = useState(0);
+  const browsing = !!selectedStudent?.archiveView;
+  const isLocked = term === 'term2' || browsing;
+  const displayedSubjects = browsing ? currentResults.map(r => ({
+    id: r.subject_id, name: r.subjects?.name || 'Archived subject'
+  })) : subjects;
+
+  useEffect(() => {
+    if (term !== 'term3' || !school) return;
+    let cancelled = false;
+    setArchive({});
+    async function loadArchive() {
+      try {
+        const rows = [];
+        for (;;) {
+          const { data } = await supabase.from('students')
+            .select('*, classes(name), results!inner(term)')
+            .eq('school_id', school.id).eq('results.term', 'term3')
+            .order('name').order('id').range(rows.length, rows.length + 99).throwOnError();
+          if (cancelled) return;
+          if (!data.length) break;
+          rows.push(...data);
+        }
+        setArchive({rows});
+      } catch (error) {
+        if (!cancelled) setArchive({error: error.message});
+      }
+    }
+    loadArchive();
+    return () => { cancelled = true; };
+  }, [term, school, refresh]);
 
   const init = useCallback(async () => {
     const { data: schools } = await supabase.from('schools').select('*').limit(1);
@@ -233,37 +263,59 @@ const TeacherDashboard = () => {
 
   useEffect(() => { init(); }, [init]);
 
+  const request = React.useRef(0);
+  const [loaded, setLoaded] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const ready = selectedStudent && loaded?.student === selectedStudent.id && loaded.term === term;
   const selectStu = useCallback(async (s) => {
+    const token = ++request.current;
+    setLoaded(null);
+    setPreview(null);
     setSelectedStudent(s); setSide(false);
-    const { data: rs } = await supabase.from('results').select('*, subjects(name)').eq('student_id', s.id).eq('term', term);
-    const { data: co } = await supabase.from('comments').select('*').eq('student_id', s.id).eq('term', term).maybeSingle();
-    setCurrentResults(rs || []);
-    setScores(rs?.reduce((a, r) => ({ ...a, [r.subject_id]: r.scores }), {}) || {});
-    setCommentData(co ? {
-      ...co,
-      behaviors: co.behaviors || {},
-      total_days: co.total_days || co.behaviors?.total_days || '',
-      present: co.present || co.behaviors?.present || '',
-      absent: co.absent || co.behaviors?.absent || '',
-      submission_status: co.submission_status || 'draft'
-    } : { behaviors: {}, submission_status: 'draft', total_days: '', present: '', absent: '' });
+    try {
+      const { data: rs } = await supabase.from('results').select('*, subjects(name)').eq('student_id', s.id).eq('term', term).throwOnError();
+      const { data: co } = await supabase.from('comments').select('*').eq('student_id', s.id).eq('term', term).maybeSingle().throwOnError();
+      if (token !== request.current) return;
+      setCurrentResults(rs || []);
+      setScores(rs?.reduce((a, r) => ({ ...a, [r.subject_id]: r.scores }), {}) || {});
+      setCommentData(co ? {
+        ...co,
+        behaviors: co.behaviors || {},
+        total_days: co.total_days || co.behaviors?.total_days || '',
+        present: co.present || co.behaviors?.present || '',
+        absent: co.absent || co.behaviors?.absent || '',
+        submission_status: co.submission_status || 'draft'
+      } : { behaviors: {}, submission_status: 'draft', total_days: '', present: '', absent: '' });
+      setLoaded({student: s.id, term});
+    } catch (err) {
+      if (token === request.current) setLoaded({error: err.message});
+    }
   }, [term]);
 
   // Re-load student data when term switches
   useEffect(() => {
-    if (selectedStudent) selectStu(selectedStudent);
+    if (selectedStudent?.archiveView) {
+      ++request.current;
+      setSelectedStudent(null);
+      setPreview(null);
+      setLoaded(null);
+    } else if (selectedStudent) selectStu(selectedStudent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [term]);
 
   const loadClass = async (id) => {
+    const token = ++request.current; setSelectedStudent(null); setLoaded(null); setStudents([]); setSubjects([]);
     setSelectedClassId(id);
     const { data: st } = await supabase.from('students').select('*, classes(name)').eq('class_id', id);
     const { data: sub } = await supabase.from('subjects').select('*').eq('class_id', id);
+    if (request.current !== token) return;
     setStudents(st || []); setSubjects(sub || []); setSelectedStudent(null);
   };
 
   const saveResults = async () => {
-    if (isLocked) return;
+    if (isLocked || !ready || saving) return;
+    const token = request.current;
+    setSaving(true);
     try {
       const ups = subjects.map(s => {
         const sc = scores[s.id] || { ca: 0, exam: 0 };
@@ -275,8 +327,21 @@ const TeacherDashboard = () => {
           total: (parseFloat(sc.ca) || 0) + (parseFloat(sc.exam) || 0)
         };
       });
-      await supabase.from('results').delete().eq('student_id', selectedStudent.id).eq('term', term);
-      await supabase.from('results').insert(ups);
+      // Update only rows that were loaded. Never erase a term before saving.
+      const additions = [];
+      for (const row of ups) {
+        const matches = currentResults.filter(r => r.subject_id === row.subject_id);
+        if (matches.length > 1) throw new Error('Duplicate scores found for this subject.');
+        if (!matches.length) {
+          if (scores[row.subject_id]) additions.push(row);
+          continue;
+        }
+        if (JSON.stringify(matches[0].scores) === JSON.stringify(row.scores)) continue;
+        await supabase.from('results').update({scores: row.scores, total: row.total})
+          .eq('student_id', row.student_id).eq('subject_id', row.subject_id)
+          .eq('term', term).select('subject_id').single().throwOnError();
+      }
+      if (additions.length) await supabase.from('results').insert(additions).throwOnError();
       const finalBehaviors = { ...(commentData.behaviors || {}), total_days: commentData.total_days, present: commentData.present, absent: commentData.absent };
       const commentPayload = {
         student_id: selectedStudent.id,
@@ -289,8 +354,8 @@ const TeacherDashboard = () => {
       if (commentData.id) commentPayload.id = commentData.id;
       const { error } = await supabase.from('comments').upsert(commentPayload, { onConflict: 'student_id,term' });
       if (error) throw error;
-      alert("Saved Successfully!"); await selectStu(selectedStudent);
-    } catch (e) { alert("Error saving: " + e.message); }
+      alert("Saved Successfully!"); if (token === request.current) await selectStu(selectedStudent);
+    } catch (e) { alert("Save incomplete. Reload before retrying. " + e.message); } finally { setSaving(false); }
   };
 
   const downloadWholeSchoolZip = async () => {
@@ -300,18 +365,34 @@ const TeacherDashboard = () => {
     setIsZipping(true);
     try {
       const zip = new JSZip();
-      const { data: allSt } = await supabase.from('students').select('*, classes(name)').eq('school_id', school.id);
-      const stIds = allSt.map(s => s.id);
-      const { data: allRes } = await supabase.from('results').select('*, subjects(*)').in('student_id', stIds).eq('term', term);
-      const { data: allCom } = await supabase.from('comments').select('*').in('student_id', stIds).eq('term', term);
+      const readPages = async (query) => {
+        const rows = [];
+        for (;;) {
+          const {data} = await query().range(rows.length, rows.length + 499).throwOnError();
+          if (!data.length) return rows;
+          rows.push(...data);
+        }
+      };
+      const allSt = await readPages(() => supabase.from('students').select('*, classes(name)')
+        .eq('school_id', school.id).order('id'));
+      const allRes = [], allCom = [];
+      for (let i = 0; i < allSt.length; i += 50) {
+        const ids = allSt.slice(i, i + 50).map(s => s.id);
+        allRes.push(...await readPages(() => supabase.from('results').select('*, subjects(*)')
+          .in('student_id', ids).eq('term', term).order('student_id').order('subject_id')));
+        allCom.push(...await readPages(() => supabase.from('comments').select('*')
+          .in('student_id', ids).eq('term', term).order('student_id')));
+      }
+      if (!allRes.length) throw new Error('No scores returned for this term.');
       for (const student of allSt) {
         const studentResults = allRes.filter(r => r.student_id === student.id);
+        if (term === 'term3' && !studentResults.length) continue;
         const studentComments = allCom.find(c => c.student_id === student.id) || { behaviors: {} };
         const className = student.classes?.name || 'General';
         const blob = await pdf(
           <ResultPDF school={school} student={student} results={studentResults} comments={studentComments} type={zipType} termLabel={TERM_LABELS[term] || term} />
         ).toBlob();
-        zip.folder(className).file(`${student.name.replace(/\s+/g, '_')}_Result.pdf`, blob);
+        zip.folder(className).file(`${student.name.replace(/\s+/g, '_')}_${student.admission_no || student.id}_Result.pdf`, blob);
       }
       const content = await zip.generateAsync({ type: 'blob' });
       const safeTermName = (TERM_LABELS[term] || term).replace(/\s+/g, '_').replace(/[/\\?%*:|"<>]/g, '-');
@@ -379,7 +460,7 @@ const TeacherDashboard = () => {
             {isZipping ? <Loader2 className="animate-spin" size={14} /> : <Archive size={14} />}
             {isZipping ? 'Generating...' : 'Download ZIP'}
           </button>
-          {selectedStudent && (
+          {ready && !saving && (
             <div className="flex gap-2">
               <button onClick={() => setPreview('mid')} className="bg-slate-100 px-4 py-2 rounded-xl font-bold text-xs uppercase tracking-tighter">Mid Preview</button>
               <button onClick={() => setPreview('full')} className="bg-indigo-50 text-indigo-600 px-4 py-2 rounded-xl font-bold text-xs uppercase tracking-tighter">Full Preview</button>
@@ -392,14 +473,37 @@ const TeacherDashboard = () => {
         </div>
 
         <div className="flex-1 overflow-y-auto p-8">
-          {selectedStudent ? (
+          {term === 'term3' && (
+            <div className="mb-5 rounded-xl bg-indigo-50 p-4">
+              <label className="block font-bold text-indigo-950">Saved third-term results · All classes
+                <select className="mt-2 w-full rounded-lg border p-3" disabled={saving || !archive.rows?.length}
+                  value={browsing ? selectedStudent.id : ''}
+                  onChange={e => {
+                    const row = archive.rows.find(student => student.id === e.target.value);
+                    if (row) { setTab('scores'); selectStu({...row, archiveView: true}); }
+                  }}>
+                  <option value="" disabled>{archive.error ? 'Could not load records' : !archive.rows ? 'Loading…' :
+                    archive.rows.length ? 'Choose a saved record (' + archive.rows.length + ')' : 'No records returned'}</option>
+                  {archive.rows?.map(row => <option key={row.id} value={row.id}>
+                    {row.name} · {row.classes?.name} · {row.admission_no}
+                  </option>)}
+                </select>
+              </label>
+              {archive.error && <p role="alert">{archive.error}</p>}
+              <button className="mt-2 text-sm underline" onClick={() => setRefresh(n => n + 1)}>Refresh list</button>
+            </div>
+          )}
+          {selectedStudent && (!ready || saving) ? (
+            <div role="status">{saving ? 'Saving…' : loaded?.error ?
+              <button onClick={() => selectStu(selectedStudent)}>Could not load scores. {loaded.error} — Retry</button> : 'Loading scores…'}</div>
+          ) : selectedStudent ? (
             <div className="max-w-4xl mx-auto space-y-8">
 
-              {/* 🔒 Lock banner */}
+              <h2 className="font-bold">{selectedStudent.name} · {selectedStudent.classes?.name} · {selectedStudent.admission_no}</h2>
               {isLocked && (
                 <div className="flex items-center gap-3 bg-amber-50 border border-amber-200 text-amber-700 px-5 py-3 rounded-2xl">
                   <Lock size={15} className="shrink-0" />
-                  <p className="text-xs font-black uppercase tracking-wider">2nd Term is locked — results are read-only. Switch to an active term (3rd Term or 1st Term 2026/2027) to enter new scores.</p>
+                  <p className="text-xs font-black uppercase tracking-wider">{browsing ? 'Saved third-term report · Read only' : '2nd Term is read-only.'}</p>
                 </div>
               )}
 
@@ -412,12 +516,15 @@ const TeacherDashboard = () => {
               {/* ── Scores tab ── */}
               {tab === 'scores' && (
                 <div className="bg-white p-8 rounded-3xl border shadow-sm">
+                  {!currentResults.length && <p>No scores returned for {TERM_LABELS[term]} under this admission number. {term === 'term3' && 'Check the saved records above before entering scores.'}</p>}
+                  {currentResults.filter(r => !displayedSubjects.some(sub => sub.id === r.subject_id)).map(r =>
+                    <p key={r.subject_id}>{r.subjects?.name || r.subject_id} (previous subject, read only) • CA {r.scores?.ca} • Exam {r.scores?.exam} • Total {r.total}</p>)}
                   <table className="w-full text-left">
                     <thead className="text-[10px] font-black uppercase text-slate-400 border-b">
                       <tr><th className="pb-4">Subject</th><th className="pb-4">CA (40%)</th><th className="pb-4">Exam (60%)</th><th className="pb-4">Total</th></tr>
                     </thead>
                     <tbody>
-                      {subjects.map(sub => (
+                      {displayedSubjects.map(sub => (
                         <tr key={sub.id} className="border-b last:border-0">
                           <td className="py-5 font-bold text-slate-700">{sub.name}</td>
                           <td>
@@ -425,7 +532,7 @@ const TeacherDashboard = () => {
                               type="number"
                               disabled={isLocked}
                               className={`w-24 border-2 rounded-xl p-2 outline-none transition ${isLocked ? 'bg-slate-50 text-slate-400 cursor-not-allowed border-slate-200' : 'focus:border-indigo-500'}`}
-                              value={scores[sub.id]?.ca || ''}
+                              value={scores[sub.id]?.ca ?? ''}
                               onChange={(e) => { if (!isLocked) setScores({ ...scores, [sub.id]: { ...(scores[sub.id] || {}), ca: e.target.value } }); }}
                             />
                           </td>
@@ -434,7 +541,7 @@ const TeacherDashboard = () => {
                               type="number"
                               disabled={isLocked}
                               className={`w-24 border-2 rounded-xl p-2 outline-none transition ${isLocked ? 'bg-slate-50 text-slate-400 cursor-not-allowed border-slate-200' : 'focus:border-indigo-500'}`}
-                              value={scores[sub.id]?.exam || ''}
+                              value={scores[sub.id]?.exam ?? ''}
                               onChange={(e) => { if (!isLocked) setScores({ ...scores, [sub.id]: { ...(scores[sub.id] || {}), exam: e.target.value } }); }}
                             />
                           </td>
@@ -505,7 +612,7 @@ const TeacherDashboard = () => {
       </div>
 
       {/* ── PDF Preview modal ── */}
-      {preview && (
+      {ready && preview && (
         <div className="fixed inset-0 z-50 bg-slate-900/90 flex flex-col p-4 backdrop-blur-md">
           <div className="bg-white p-4 flex justify-between rounded-t-3xl border-b shadow-xl">
             <button onClick={() => setPreview(null)} className="text-red-500 font-black flex items-center gap-2"><X size={20} /> CLOSE</button>
@@ -539,6 +646,7 @@ const AdminDashboard = () => {
     if (!schools || schools.length === 0) return;
     const s = schools[0];
     const { data: st } = await supabase.from('students').select('*, classes(name)').eq('school_id', s.id);
+    if (request.current !== token) return;
     setStudents(st || []); setSchool(s || {});
   }, []);
 
@@ -677,23 +785,25 @@ const ParentPortal = () => {
   const [loading, setLoading] = useState(false);
   const lookup = async () => {
     setLoading(true);
-    const { data: st } = await supabase
-      .from('students')
-      .select('*, schools(*), classes(name), results(*, subjects(*)), comments(*)')
-      .eq('admission_no', id)
-      .maybeSingle();
-    if (st) {
-      const termComment = st.comments?.find(c => c.term === termChoice || (termChoice === 'term1_2026_2027' && c.term === 'term1'));
-      const termResults = st.results?.filter(r => r.term === termChoice || (termChoice === 'term1_2026_2027' && r.term === 'term1'));
-      if (termComment?.submission_status === 'approved') {
-        setData({ ...st, results: termResults, comments: [termComment] });
+    try {
+      const { data: st } = await supabase
+        .from('students')
+        .select('*, schools(*), classes(name), results(*, subjects(*)), comments(*)')
+        .eq('admission_no', id.trim())
+        .maybeSingle().throwOnError();
+      if (st) {
+        const termComment = st.comments?.find(c => c.term === termChoice || (termChoice === 'term1_2026_2027' && c.term === 'term1'));
+        const termResults = st.results?.filter(r => r.term === termChoice || (termChoice === 'term1_2026_2027' && r.term === 'term1'));
+        if (termComment?.submission_status === 'approved') {
+          if (!termResults?.length) return alert("No scores returned for this term.");
+          setData({ ...st, results: termResults, comments: [termComment] });
+        } else {
+          alert("Result not approved or ID invalid.");
+        }
       } else {
-        alert("Result not approved or ID invalid.");
+        alert("Student not found.");
       }
-    } else {
-      alert("Student not found.");
-    }
-    setLoading(false);
+      } catch { alert("Could not retrieve the report. Please contact the school."); } finally { setLoading(false); }
   };
 
   if (data) return (
@@ -713,10 +823,10 @@ const ParentPortal = () => {
         <input className="w-full border-2 p-5 rounded-[30px] mb-4 text-center font-black" placeholder="ADM-XXXX" onChange={(e) => setId(e.target.value)} />
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-6">
           {Object.entries(TERM_LABELS).map(([key, label]) => (
-            <button key={key} onClick={() => setTermChoice(key)} className={`py-3 px-2 rounded-[20px] font-black text-xs uppercase transition ${termChoice === key ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>{label}</button>
+            <button key={key} disabled={loading} onClick={() => setTermChoice(key)} className={`py-3 px-2 rounded-[20px] font-black text-xs uppercase transition ${termChoice === key ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>{label}</button>
           ))}
         </div>
-        <button onClick={lookup} className="w-full bg-indigo-600 text-white py-6 rounded-[30px] font-black uppercase text-xs">
+        <button disabled={loading} onClick={lookup} className="w-full bg-indigo-600 text-white py-6 rounded-[30px] font-black uppercase text-xs">
           {loading ? <Loader2 className="animate-spin mx-auto" /> : 'Access Transcript'}
         </button>
       </div>
